@@ -405,3 +405,54 @@ Answers are released during the tutorial. After `git pull`, open the stage and p
 | `2026-11-05-imu_demo.py` | The demo (pygame) |
 | `imu_lib.py` | Given code: rotations, the recorded and live head motions, the simulated IMU, the magnet parser and its unit checks, the given parts of the filters |
 | `notes/08-tutorial.md` | Design plan for the tutorial |
+
+## Tutorial 10 — Coordinate-Based Networks (`2026-11-19-nerf_demo.py`)
+
+*Query a Menger sponge's SDF, volume-render it by hand one quantity at a time, and learn its 27 recursive bits from three photos.*
+
+Companion to Lecture 9 (slides 142–147: implicit representations, occupancy networks and DeepSDF;
+slides 169–173: ray marching to a surface; slides 183–188: NeRF and volume rendering; slides
+190–197: positional encoding). The scene is a Menger sponge in the unit cube, written as functions
+of a point `x`: its signed distance `f(x)`, its occupancy `o(x) = P[d₁(x)] · P[d₂(x)]` with the
+base-3 digits `d_k(x) = ⌊3^k x⌋ mod 3`, and a density `σ(x) = σ_max · o(x)` with a fixed colour `c(x)`.
+
+### Run
+
+Same setup as above (this tutorial needs numpy, pygame, torch and matplotlib), then:
+
+```bash
+python 2026-11-19-nerf_demo.py
+```
+
+### What to do
+
+Everything happens in the window; there is no code to write. Each tab shows its equations on the
+right with the current numbers filled in.
+
+| Tab | You do | Slides | What you see |
+|---|---|---|---|
+| 1 SDF | click in the slice to query `f(x)`; right-drag to cast a ray; **→** steps `t ← t + f(o + t d)` | 143, 170 | the circle of radius `\|f(x)\|` touching the surface; the steps shrink near walls |
+| 2 Render | click a pixel to cast its ray; **→** reveals `σ, c`, then `δ`, `α`, `T`, `w`, `C` for each sample | 184–185 | the ray strip (σ, α bars, T curve, weights), the pixel filling in, the image next to a 512-sample reference |
+| 2 Render | change the sampling (Manual / Uniform / Stratified / fine pass, **N**), σ_max, the level, and the view (**F**ront / **K** corner) | 188 | thin walls missed by few samples; seeing through the tunnels from the front only |
+| 3 Learn | flip cells of the 3 × 3 × 3 pattern until your renders match the photos; **H** shows what each flip would do | 186–187, 193 | the loss, the residuals, which cells decide a hovered point (`d₁`, `d₂`) |
+| 3 Learn | **Y** the mystery fractal; **T** train the 27 bits, **V** train 729 free voxels | 137–142 | both fit the photos; only the recursive model gets the held-out view right |
+
+Questions to discuss: Why does the circle never cross the surface? What does a grazing ray do? Why
+`1 − exp(−σδ)` and not `σδ` (make δ large)? Where does T end looking down a tunnel, and from a
+corner? Why does one bit change pixels at two scales? Why is the centre cell's hint 0 at the start?
+Why are three photos enough for 27 parameters but not for 729?
+
+Keys: **0–4** tabs · tab 1: **→** step · **Space** run · **Backspace** clear · **L** level 2 / 3 ·
+tab 2: **→ / ←** next / previous quantity · **Shift+→** next sample · **End** all · **Home** restart ·
+**Space** play · **F / K** Front / Corner · **M / U / S** Manual / Uniform / Stratified · **G** fine pass ·
+**J** new jitter · **[ ]** N · **L** level · tab 3: **H** hints · **T** train · **V** voxels · **B** full cube ·
+**E** empty · **Y** mystery / Menger · **Esc** quit.
+
+### Files
+
+| Path | What |
+|---|---|
+| `2026-11-19-nerf_demo.py` | The demo (pygame) |
+| `nerf_lib.py` | Given code: the Menger SDF and recursive occupancy, colour field, cameras, sphere tracing, samplers, the volume renderer (per ray, with every intermediate, and per image), training of the 27 bits and of the voxel grid |
+| `assets/nerf_mystery_*.png` | The three photos and the held-out view of the mystery fractal |
+| `notes/10-tutorial.md` | Design plan for the tutorial |
