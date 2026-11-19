@@ -1,30 +1,26 @@
 """Given code for Tutorial 10 (2026-11-19, Coordinate-Based Networks).
 
-The scene is a Menger sponge in the unit cube [0, 1]^3, written three ways:
+The scene is a level-2 Menger sponge in the unit cube [0, 1]^3, written as functions of a point x:
 
-    menger_sdf(x)            signed distance (DeepSDF's output)
-    occupancy(x, P)          1 inside, 0 outside (ONet's output), from the recursive rule
-                             o(x) = prod_k P[d_k(x)],  d_k(x) = floor(3^k x) mod 3
-    density(x) = SIGMA_MAX * occupancy(x),  colour(x)   (NeRF's outputs)
+    menger_sdf(x)            signed distance (what DeepSDF learns)
+    occupancy(x, P)          o(x) = P[d1(x)] * P[d2(x)],  d_k(x) = floor(3^k x) mod 3
+    density SIGMA_MAX * o(x) and colour(x)   (what NeRF learns)
 
-and rendered two ways: sphere tracing the SDF (the shaded 3D views) and volume rendering the
-density (the camera images, the ray walk-through, and training).
+Rendering: voxel_cast / shade_voxels draw the 9 x 9 x 9 small cubes exactly (3D views, picking);
+volume_render / ray_breakdown volume-render the density; SDFFit and NeRFFit are the two networks.
 """
-import json
 import math
-import os
 
 import numpy as np
 import torch
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-ANSWERS = os.path.join(HERE, 'answers')
-ASSETS = os.path.join(HERE, 'assets')
+import torch.nn as nn
+import torch.nn.functional as F
 
 CENTER = np.array([0.5, 0.5, 0.5])
 SIGMA_MAX = 40.0                       # density inside the solid, per unit length
-BG_COLOR = np.array([0.90, 0.92, 0.95])
+BG_COLOR = np.array([0.93, 0.94, 0.96])
 LEVEL = 2
+GRID = 3 ** LEVEL                      # 9 small cubes per side
 
 torch.set_grad_enabled(False)          # turned on only where we train
 
@@ -45,9 +41,8 @@ FULL = np.ones(27)
 
 
 def digits(x, k):
-    """Level-k digits floor(3^k x) mod 3 per axis, as int64 (..., 3). x is clamped into the cube."""
-    s = 3 ** k
-    return (torch.floor(x.clamp(0, 1 - 1e-7) * s).long() % 3)
+    """Level-k digits floor(3^k x) mod 3 per axis, int64 (..., 3)."""
+    return torch.floor(x.clamp(0, 1 - 1e-7) * 3 ** k).long() % 3
 
 
 def cell_index(x, k):
@@ -59,36 +54,41 @@ def inside_cube(x):
     return ((x >= 0) & (x <= 1)).all(dim=-1)
 
 
-def occupancy(x, P, levels=LEVEL):
-    """o(x) = prod_k P[d_k(x)] inside the cube, 0 outside. P: 27 numbers (0/1 or soft)."""
-    P = torch.as_tensor(P, dtype=torch.float32)
+def occupancy(x, P=MENGER, levels=LEVEL):
+    """o(x) = prod_k P[d_k(x)] inside the cube, 0 outside."""
+    P = torch.as_tensor(np.asarray(P, float), dtype=torch.float32)
     o = inside_cube(x).float()
     for k in range(1, levels + 1):
         o = o * P[cell_index(x, k)]
     return o
 
 
-def colour(x, levels=LEVEL):
-    """Fixed colour field c(x): blue -> orange across the cube, brighter at the top, and a faint
-    checker on the finest cells so their faces read. It is given, never learned."""
+def voxel_grid(P=MENGER):
+    """The 9 x 9 x 9 small cubes of the level-2 pattern, bool [ix, iy, iz]."""
+    a = np.asarray(P).reshape(3, 3, 3) > 0.5
+    i = np.arange(GRID)
+    d1, d2 = i // 3, i % 3
+    return a[d1][:, d1][:, :, d1] & a[d2][:, d2][:, :, d2]
+
+
+def colour(x):
+    """Fixed colour field c(x): blue -> green -> orange across the cube, brighter at the top,
+    a faint checker on the small cubes. Given in tabs 3-4, learned in tab 5."""
     a = torch.tensor([0.22, 0.45, 0.92])
     m = torch.tensor([0.20, 0.70, 0.45])
     b = torch.tensor([0.98, 0.62, 0.10])
     s = ((x[..., 0] - x[..., 2] + 1) * 0.5).clamp(0, 1)[..., None]
     c = torch.where(s < 0.5, a + (m - a) * (2 * s), m + (b - m) * (2 * s - 1))
     c = c * (0.70 + 0.38 * x[..., 1:2].clamp(0, 1))
-    d = digits(x, levels)
-    odd = ((d.sum(dim=-1) % 2) == 1)[..., None]
-    c = torch.where(odd, c * 0.84, c)
-    return c.clamp(0, 1)
+    odd = ((digits(x, LEVEL).sum(dim=-1) % 2) == 1)[..., None]
+    return torch.where(odd, c * 0.9, c).clamp(0, 1)
 
 
 # ---------------------------------------------------------------- the SDF
 
 def _box2(u, v, h):
     qx, qy = u.abs() - h, v.abs() - h
-    out = torch.sqrt(qx.clamp(min=0) ** 2 + qy.clamp(min=0) ** 2)
-    return out + torch.maximum(qx, qy).clamp(max=0)
+    return torch.sqrt(qx.clamp(min=0) ** 2 + qy.clamp(min=0) ** 2) + torch.maximum(qx, qy).clamp(max=0)
 
 
 def box_sdf(x):
@@ -97,13 +97,11 @@ def box_sdf(x):
 
 
 def menger_sdf(x, levels=LEVEL):
-    """Signed distance to the Menger sponge: the cube minus the tunnels of every level.
-    The level-k tunnels are infinite square prisms of half-width 3^-k / 2, one per axis,
-    repeated with period 3^-(k-1)."""
+    """Signed distance to the Menger sponge: the cube minus the tunnels of every level
+    (infinite square prisms of half-width 3^-k / 2, repeated with period 3^-(k-1))."""
     holes = None
     for k in range(1, levels + 1):
-        period = 3.0 ** (1 - k)
-        h = 0.5 * 3.0 ** (-k)
+        period, h = 3.0 ** (1 - k), 0.5 * 3.0 ** (-k)
         u = torch.remainder(x, period) - period / 2
         for a, b in ((0, 1), (1, 2), (0, 2)):
             d = _box2(u[..., a], u[..., b], h)
@@ -111,80 +109,59 @@ def menger_sdf(x, levels=LEVEL):
     return torch.maximum(box_sdf(x), -holes)
 
 
-def sdf_normal(x, levels=LEVEL, h=2e-4):
-    e = torch.eye(3) * h
-    g = torch.stack([menger_sdf(x + e[i], levels) - menger_sdf(x - e[i], levels) for i in range(3)], dim=-1)
-    return g / g.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+def sdf_at(p):
+    return float(menger_sdf(torch.tensor(np.asarray(p, float)[None], dtype=torch.float32))[0])
 
 
 # ---------------------------------------------------------------- cameras and rays
 
 class Camera:
-    """Pinhole camera looking at `target`. Pixel (i, j) = (row, column); rays through pixel centres."""
+    """Pinhole camera looking at `target`; rays through pixel centres (column, row)."""
 
     def __init__(self, eye, target=CENTER, up=(0, 1, 0), fov=38.0):
         self.eye = np.asarray(eye, float)
-        self.target = np.asarray(target, float)
-        f = self.target - self.eye
+        f = np.asarray(target, float) - self.eye
         f /= np.linalg.norm(f)
         r = np.cross(f, up)
         if np.linalg.norm(r) < 1e-6:
             r = np.cross(f, (0, 0, 1))
         r /= np.linalg.norm(r)
-        u = np.cross(r, f)
-        self.R = np.stack([r, u, f])           # rows: right, up, forward
+        self.R = np.stack([r, np.cross(r, f), f])      # rows: right, up, forward
         self.fov = fov
 
-    def focal(self, w):
-        return 0.5 * w / math.tan(math.radians(self.fov) / 2)
-
-    def dirs(self, w, h=None):
-        h = h or w
-        fl = self.focal(w)
-        j, i = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
-        x = (j - w / 2) / fl
-        y = -(i - h / 2) / fl
-        d = x[..., None] * self.R[0] + y[..., None] * self.R[1] + self.R[2]
-        d /= np.linalg.norm(d, axis=-1, keepdims=True)
-        return d
+    def focal(self, w, h):
+        return 0.5 * min(w, h) / math.tan(math.radians(self.fov) / 2)
 
     def rays(self, w, h=None):
-        d = torch.tensor(self.dirs(w, h), dtype=torch.float32).reshape(-1, 3)
-        o = torch.tensor(self.eye, dtype=torch.float32).expand_as(d).contiguous()
-        return o, d
-
-    def ray(self, px, py, w, h=None):
-        """Ray through the (float) pixel position (px = column, py = row)."""
         h = h or w
-        fl = self.focal(w)
-        x = (px - w / 2) / fl
-        y = -(py - h / 2) / fl
-        d = x * self.R[0] + y * self.R[1] + self.R[2]
+        fl = self.focal(w, h)
+        j, i = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
+        d = ((j - w / 2) / fl)[..., None] * self.R[0] - ((i - h / 2) / fl)[..., None] * self.R[1] + self.R[2]
+        d = torch.tensor(d / np.linalg.norm(d, axis=-1, keepdims=True), dtype=torch.float32).reshape(-1, 3)
+        return torch.tensor(self.eye, dtype=torch.float32).expand_as(d).contiguous(), d
+
+    def ray(self, px, py, w, h):
+        fl = self.focal(w, h)
+        d = (px - w / 2) / fl * self.R[0] - (py - h / 2) / fl * self.R[1] + self.R[2]
         return self.eye.copy(), d / np.linalg.norm(d)
 
-    def project(self, X, w, h=None):
+    def project(self, X, w, h):
         """World points (..., 3) -> pixel x, y and depth along the view axis."""
-        h = h or w
         Xc = (np.asarray(X, float) - self.eye) @ self.R.T
         z = Xc[..., 2]
-        fl = self.focal(w)
         zs = np.where(np.abs(z) < 1e-6, 1e-6, z)
+        fl = self.focal(w, h)
         return w / 2 + fl * Xc[..., 0] / zs, h / 2 - fl * Xc[..., 1] / zs, z
 
 
-def orbit_camera(az, el, dist=2.7, fov=38.0):
-    """az, el in degrees. az = el = 0 looks down the -z axis (the Front view)."""
+def orbit_camera(az, el, dist=2.9, fov=38.0):
     a, e = math.radians(az), math.radians(el)
     eye = CENTER + dist * np.array([math.cos(e) * math.sin(a), math.sin(e), math.cos(e) * math.cos(a)])
-    up = (0, 1, 0) if abs(el) < 89 else (0, 0, -1)
-    return Camera(eye, CENTER, up, fov)
-
-
-VIEWS = {'Front': (0.0, 0.0), 'Corner': (45.0, 35.264)}
+    return Camera(eye, CENTER, (0, 1, 0), fov)
 
 
 def box_intersect(o, d):
-    """Slab test with the unit cube. Returns t_near (>= 0), t_far, hit (torch or numpy alike)."""
+    """Slab test with the unit cube: t_near (>= 0), t_far, hit. numpy or torch."""
     if isinstance(o, np.ndarray):
         inv = 1.0 / np.where(np.abs(d) < 1e-12, 1e-12, d)
         t0, t1 = (0 - o) * inv, (1 - o) * inv
@@ -198,353 +175,358 @@ def box_intersect(o, d):
     return tn, tf, tf > tn
 
 
-# ---------------------------------------------------------------- sphere tracing (shaded views)
+# ---------------------------------------------------------------- drawing the small cubes exactly
 
 LIGHT = np.array([0.35, 0.85, 0.55]) / np.linalg.norm([0.35, 0.85, 0.55])
 
 
-def sphere_trace(o, d, levels=LEVEL, steps=160, eps=3e-4):
-    """March each ray by f(o + t d) until f < eps. Returns t, hit mask, step counts."""
-    tn, tf, hit = box_intersect(o, d)
-    t = tn.clone()
-    n_steps = torch.zeros_like(t)
-    active = torch.nonzero(hit).squeeze(1)
-    done = torch.zeros_like(hit)
-    for it in range(steps):
-        if active.numel() == 0:
+def voxel_cast(o, d, grid):
+    """Walk each ray through the voxel grid (Amanatides & Woo) to its first full cube.
+    Returns t, hit, the face normal and the cube (ix, iy, iz), -1 where nothing is hit."""
+    g = torch.as_tensor(np.asarray(grid), dtype=torch.bool)
+    n = g.shape[0]
+    R = o.shape[0]
+    t_hit = torch.full((R,), float('inf'))
+    normal = torch.zeros(R, 3)
+    cell_out = torch.full((R, 3), -1, dtype=torch.long)
+    tn, tf, inbox = box_intersect(o, d)
+    idx = torch.nonzero(inbox).squeeze(1)
+    if idx.numel() == 0:
+        return t_hit, torch.zeros(R, dtype=torch.bool), normal, cell_out
+    oo, dd, t0 = o[idx], d[idx], tn[idx]
+    inv = 1.0 / torch.where(dd.abs() < 1e-12, torch.full_like(dd, 1e-12), dd)
+    axis = torch.minimum((0 - oo) * inv, (1 - oo) * inv).argmax(dim=1)
+    cell = torch.floor((oo + (t0 + 1e-6)[:, None] * dd) * n).long().clamp(0, n - 1)
+    step = torch.where(dd >= 0, 1, -1)
+    tmax = ((cell + (step > 0).long()).float() / n - oo) * inv
+    tdelta = inv.abs() / n
+    tcur = t0.clone()
+    alive = torch.arange(idx.numel())
+    for _ in range(3 * n + 3):
+        c = cell[alive]
+        occ = g[c[:, 0], c[:, 1], c[:, 2]]
+        if occ.any():
+            h = alive[occ]
+            gi = idx[h]
+            t_hit[gi] = tcur[h]
+            nrm = torch.zeros(h.numel(), 3)
+            nrm[torch.arange(h.numel()), axis[h]] = -step[h, axis[h]].float()
+            normal[gi] = nrm
+            cell_out[gi] = cell[h]
+            alive = alive[~occ]
+        if alive.numel() == 0:
             break
-        p = o[active] + t[active, None] * d[active]
-        f = menger_sdf(p, levels)
-        conv = f < eps
-        done[active[conv]] = True
-        t[active] = t[active] + torch.where(conv, torch.zeros_like(f), f)
-        n_steps[active] += 1
-        keep = (~conv) & (t[active] < tf[active])
-        active = active[keep]
-    return t, done & hit, n_steps
+        tm = tmax[alive]
+        a = tm.argmin(dim=1)
+        r = torch.arange(alive.numel())
+        tcur[alive] = tm[r, a]
+        axis[alive] = a
+        cell[alive, a] += step[alive, a]
+        tmax[alive, a] += tdelta[alive, a]
+        cc = cell[alive]
+        alive = alive[((cc >= 0) & (cc < n)).all(dim=1)]
+        if alive.numel() == 0:
+            break
+    return t_hit, torch.isfinite(t_hit), normal, cell_out
 
 
-def shade(cam, w, h, levels=LEVEL):
-    """Sphere-traced, Lambert-shaded image (h, w, 3) in [0, 1] and its depth (inf where empty)."""
+def _lit(p, nrm, d, base):
+    lam = (nrm @ torch.tensor(LIGHT, dtype=torch.float32)).clamp(min=0)
+    head = (-(nrm * d).sum(-1)).clamp(min=0)
+    return (base * (0.40 + 0.46 * lam + 0.22 * head)[:, None]).clamp(0, 1)
+
+
+def shade_voxels(cam, w, h, grid=None):
+    """The small cubes, Lambert-shaded with dark edges. Returns image (h, w, 3) and depth (h, w)."""
+    grid = voxel_grid() if grid is None else grid
     o, d = cam.rays(w, h)
-    t, hit, _ = sphere_trace(o, d, levels)
+    t, hit, nrm, cell = voxel_cast(o, d, grid)
     img = torch.tensor(BG_COLOR, dtype=torch.float32).expand(o.shape[0], 3).clone()
     depth = torch.full((o.shape[0],), float('inf'))
     if hit.any():
-        idx = torch.nonzero(hit).squeeze(1)
-        p = o[idx] + t[idx, None] * d[idx]
-        n = sdf_normal(p, levels)
-        lam = (n @ torch.tensor(LIGHT, dtype=torch.float32)).clamp(min=0)
-        head = (-(n * d[idx]).sum(-1)).clamp(min=0)
-        k = 0.42 + 0.48 * lam + 0.22 * head
-        img[idx] = (colour(p, levels) * k[:, None]).clamp(0, 1)
-        fwd = torch.tensor(cam.R[2], dtype=torch.float32)
-        depth[idx] = t[idx] * (d[idx] @ fwd)
+        i = torch.nonzero(hit).squeeze(1)
+        p = o[i] + t[i, None] * d[i]
+        n = np.asarray(grid).shape[0]
+        local = p * n - cell[i].float()
+        in_face = nrm[i].abs() < 0.5
+        e = torch.where(in_face, torch.minimum(local, 1 - local), torch.ones_like(local)).min(dim=1).values
+        base = colour(p - nrm[i] * 1e-4)
+        base = torch.where((e < 0.05)[:, None], base * 0.72, base)
+        img[i] = _lit(p, nrm[i], d[i], base)
+        depth[i] = t[i] * (d[i] @ torch.tensor(cam.R[2], dtype=torch.float32))
     return img.reshape(h, w, 3).numpy(), depth.reshape(h, w).numpy()
 
 
-# ---------------------------------------------------------------- sampling along a ray
-
-def uniform_ts(tn, tf, n):
-    """t_i = t_n + (i - 1) (t_f - t_n) / N,  i = 1..N  (left end of each bin)."""
-    return tn + (tf - tn) * np.arange(n) / n
-
-
-def stratified_ts(tn, tf, n, rng):
-    """t_i = t_n + (i - 1 + u_i) (t_f - t_n) / N,  u_i ~ U[0, 1)."""
-    return tn + (tf - tn) * (np.arange(n) + rng.random(n)) / n
-
-
-def deltas(ts, tf):
-    """delta_i = t_{i+1} - t_i with t_{N+1} = t_f."""
-    nxt = np.append(ts[1:], tf)
-    return np.maximum(nxt - ts, 0.0)
+def pick(cam, px, py, w, h, grid=None):
+    """The cube under a pixel: dict(o, d, t, point, normal, cell) or None."""
+    grid = voxel_grid() if grid is None else grid
+    o, d = cam.ray(px, py, w, h)
+    t, hit, nrm, cell = voxel_cast(torch.tensor(o[None], dtype=torch.float32),
+                                   torch.tensor(d[None], dtype=torch.float32), grid)
+    if not bool(hit[0]):
+        return None
+    t = float(t[0])
+    return dict(o=o, d=d, t=t, point=o + t * d, normal=nrm[0].numpy(), cell=tuple(cell[0].tolist()))
 
 
-def fine_ts(ts, w, tf, n_fine, rng=None):
-    """NeRF's second pass: draw n_fine more samples where the coarse weights are large
-    (inverse CDF of the piecewise-constant pdf over the bins [t_i, t_{i+1}])."""
-    edges = np.append(ts, tf)
-    pdf = np.asarray(w, float) + 1e-5
-    cdf = np.concatenate([[0], np.cumsum(pdf) / pdf.sum()])
-    u = (np.arange(n_fine) + (rng.random(n_fine) if rng is not None else 0.5)) / n_fine
-    k = np.clip(np.searchsorted(cdf, u, side='right') - 1, 0, len(pdf) - 1)
-    frac = (u - cdf[k]) / np.maximum(cdf[k + 1] - cdf[k], 1e-12)
-    tnew = edges[k] + frac * (edges[k + 1] - edges[k])
-    return np.sort(np.concatenate([ts, tnew]))
+def cube_edges(lo, size):
+    """The 12 edges of an axis-aligned cube, as pairs of 3D points."""
+    lo = np.asarray(lo, float)
+    c = [lo + size * np.array(v, float) for v in
+         ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))]
+    e = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+    return [(c[a], c[b]) for a, b in e]
 
 
-# ---------------------------------------------------------------- volume rendering, one ray at a time
-
-def query(points, P=MENGER, levels=LEVEL, sigma_max=SIGMA_MAX, field=None):
-    """The 'network': x -> (sigma, c). numpy in, numpy out."""
-    x = torch.tensor(np.asarray(points, float), dtype=torch.float32)
-    o = occupancy(x, P, levels) if field is None else field(x)
-    return (sigma_max * o).numpy().astype(float), colour(x, levels).numpy().astype(float)
-
+# ---------------------------------------------------------------- volume rendering
 
 def composite(sigma, c, delta, bg=BG_COLOR):
-    """The per-sample loop of the volume rendering equation, every intermediate kept.
-
-        alpha_i = 1 - exp(-sigma_i delta_i)
-        T_i     = prod_{j<i} (1 - alpha_j)
-        w_i     = T_i alpha_i
-        C       = sum_i w_i c_i + T_{N+1} c_bg
-    """
+    """The per-sample loop: alpha_i = 1 - exp(-sigma_i delta_i), T_i = prod_{j<i} (1 - alpha_j),
+    w_i = T_i alpha_i, C = sum_i w_i c_i + T_{N+1} c_bg. Every intermediate is kept."""
     n = len(sigma)
     alpha = 1.0 - np.exp(-np.asarray(sigma) * np.asarray(delta))
     T = np.ones(n + 1)
     for i in range(n):
         T[i + 1] = T[i] * (1.0 - alpha[i])
     w = T[:n] * alpha
-    C_run = np.cumsum(w[:, None] * np.asarray(c).reshape(n, 3), axis=0) if n else np.zeros((0, 3))
+    c = np.asarray(c).reshape(n, 3)
+    C_run = np.cumsum(w[:, None] * c, axis=0) if n else np.zeros((0, 3))
     C = (C_run[-1] if n else np.zeros(3)) + T[n] * np.asarray(bg)
     return dict(alpha=alpha, T=T, w=w, C_run=C_run, C=C)
 
 
-def ray_breakdown(o, d, ts, tf, **kw):
-    pts = o[None, :] + ts[:, None] * d[None, :]
-    sigma, c = query(pts, **kw) if len(ts) else (np.zeros(0), np.zeros((0, 3)))
-    delta = deltas(ts, tf)
+def ray_breakdown(o, d, n):
+    """N uniform samples between where the ray enters and leaves the cube, every quantity kept."""
+    tn, tf, hit = box_intersect(o[None], d[None])
+    if not bool(hit[0]):
+        return None
+    tn, tf = float(tn[0]), float(tf[0])
+    ts = tn + (tf - tn) * np.arange(n) / n
+    pts = o[None] + ts[:, None] * d[None]
+    x = torch.tensor(pts, dtype=torch.float32)
+    sigma = (SIGMA_MAX * occupancy(x)).numpy().astype(float)
+    c = colour(x).numpy().astype(float)
+    delta = np.append(ts[1:], tf) - ts
     out = composite(sigma, c, delta)
-    out.update(t=ts, sigma=sigma, c=c, delta=delta, points=pts)
+    out.update(t=ts, points=pts, sigma=sigma, c=c, delta=delta, tn=tn, tf=tf, o=o, d=d)
     return out
 
 
-def sigma_profile(o, d, tn, tf, n=1200, **kw):
-    ts = np.linspace(tn, tf, n)
-    sigma, _ = query(o[None, :] + ts[:, None] * d[None, :], **kw)
-    return ts, sigma
-
-
-# ---------------------------------------------------------------- volume rendering, whole images
-
-def sample_grid(tn, tf, n, mode='uniform', gen=None):
-    """(R,) near/far -> (R, n) sample positions, uniform or stratified."""
+def sample_grid(tn, tf, n, stratified=False, gen=None):
     i = torch.arange(n, dtype=torch.float32)[None, :]
-    u = torch.rand(tn.shape[0], n, generator=gen) if mode == 'stratified' else torch.zeros(1, n)
+    u = torch.rand(tn.shape[0], n, generator=gen) if stratified else torch.zeros(1, n)
     return tn[:, None] + (tf - tn)[:, None] * (i + u) / n
 
 
-def render_rays(o, d, n=64, P=MENGER, levels=LEVEL, sigma_max=SIGMA_MAX, mode='uniform', fine=0,
-                gen=None, field=None, bg=BG_COLOR):
-    """Volume-render a batch of rays. Returns colours (R, 3) and the expected-hit depth."""
+def volume_render(o, d, field, n=64, stratified=False, gen=None):
+    """field(X) -> (sigma, c). Returns pixel colours (R, 3)."""
     tn, tf, hit = box_intersect(o, d)
     tf = torch.where(hit, tf, tn)
-    ts = sample_grid(tn, tf, n, mode, gen)
-    if fine:
-        ts = _fine_torch(o, d, ts, tf, n, fine, P, levels, sigma_max, field, mode, gen)
-    nxt = torch.cat([ts[:, 1:], tf[:, None]], dim=1)
-    delta = (nxt - ts).clamp(min=0)
-    X = o[:, None, :] + ts[..., None] * d[:, None, :]
-    occ = occupancy(X, P, levels) if field is None else field(X)
-    alpha = 1 - torch.exp(-sigma_max * occ * delta)
+    ts = sample_grid(tn, tf, n, stratified, gen)
+    delta = (torch.cat([ts[:, 1:], tf[:, None]], dim=1) - ts).clamp(min=0)
+    sigma, c = field(o[:, None, :] + ts[..., None] * d[:, None, :])
+    alpha = 1 - torch.exp(-sigma * delta)
     trans = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1 - alpha], dim=1), dim=1)
     w = trans[:, :-1] * alpha
-    C = (w[..., None] * colour(X, levels)).sum(1) + trans[:, -1:] * torch.tensor(bg, dtype=torch.float32)
-    return C, w
+    return (w[..., None] * c).sum(1) + trans[:, -1:] * torch.tensor(BG_COLOR, dtype=torch.float32)
 
 
-def _fine_torch(o, d, ts, tf, n, n_fine, P, levels, sigma_max, field, mode, gen):
-    nxt = torch.cat([ts[:, 1:], tf[:, None]], dim=1)
-    delta = (nxt - ts).clamp(min=0)
-    X = o[:, None, :] + ts[..., None] * d[:, None, :]
-    occ = occupancy(X, P, levels) if field is None else field(X)
-    alpha = 1 - torch.exp(-sigma_max * occ * delta)
-    trans = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1 - alpha], dim=1), dim=1)
-    w = trans[:, :-1] * alpha + 1e-5
-    cdf = torch.cat([torch.zeros_like(w[:, :1]), torch.cumsum(w, 1) / w.sum(1, keepdim=True)], dim=1)
-    if mode == 'stratified':
-        u = (torch.arange(n_fine)[None, :] + torch.rand(ts.shape[0], n_fine, generator=gen)) / n_fine
-    else:
-        u = ((torch.arange(n_fine) + 0.5) / n_fine)[None, :].expand(ts.shape[0], n_fine)
-    k = (torch.searchsorted(cdf.contiguous(), u.contiguous(), right=True) - 1).clamp(0, n - 1)
-    edges = torch.cat([ts, tf[:, None]], dim=1)
-    c0, c1 = cdf.gather(1, k), cdf.gather(1, k + 1)
-    e0, e1 = edges.gather(1, k), edges.gather(1, k + 1)
-    tnew = e0 + (u - c0) / (c1 - c0).clamp(min=1e-12) * (e1 - e0)
-    return torch.sort(torch.cat([ts, tnew], dim=1), dim=1).values
+def true_field(X):
+    return SIGMA_MAX * occupancy(X), colour(X)
 
 
-def render_image(cam, w, n=64, chunk=8192, **kw):
-    o, d = cam.rays(w)
-    out = [render_rays(o[s:s + chunk], d[s:s + chunk], n, **kw)[0] for s in range(0, o.shape[0], chunk)]
-    return torch.cat(out).reshape(w, w, 3).numpy()
+def render_image(cam, w, h=None, n=64, field=true_field, chunk=8192):
+    h = h or w
+    o, d = cam.rays(w, h)
+    out = [volume_render(o[s:s + chunk], d[s:s + chunk], field, n) for s in range(0, o.shape[0], chunk)]
+    return torch.cat(out).reshape(h, w, 3).numpy()
 
 
-# ---------------------------------------------------------------- learning (tab 3)
+# ---------------------------------------------------------------- tab 4: carving, the photometric loss
 
-TRAIN_VIEWS = [(18.0, 12.0), (140.0, -30.0), (250.0, 38.0)]
-HELD_VIEW = (80.0, 24.0)
-TRAIN_RES = 64
-TRAIN_SAMPLES = 96
-VOXEL_RES = 9
+CARVE_VIEWS = [(18.0, 12.0), (140.0, -30.0), (250.0, 38.0), (300.0, -10.0)]
 
 
-class Views:
-    """Rays of some cameras with everything the field needs precomputed, so a loss or a
-    gradient over all of them is one gather: cell indices per level, colours, deltas."""
+class CarveLoss:
+    """L(P) = mean over the pixels of a few views of |C_P - C_photo|^2. Everything the
+    recursive field needs is precomputed, so one loss is a gather (about 10 ms)."""
 
-    def __init__(self, cams, res=TRAIN_RES, n=TRAIN_SAMPLES, levels=LEVEL):
-        self.cams, self.res, self.levels = cams, res, levels
+    def __init__(self, res=64, n=96):
+        cams = [orbit_camera(*v) for v in CARVE_VIEWS]
         os_, ds = zip(*[c.rays(res) for c in cams])
         o, d = torch.cat(os_), torch.cat(ds)
         tn, tf, hit = box_intersect(o, d)
         tf = torch.where(hit, tf, tn)
         ts = sample_grid(tn, tf, n)
-        nxt = torch.cat([ts[:, 1:], tf[:, None]], dim=1)
-        self.delta = (nxt - ts).clamp(min=0)
+        self.delta = (torch.cat([ts[:, 1:], tf[:, None]], dim=1) - ts).clamp(min=0)
         X = o[:, None, :] + ts[..., None] * d[:, None, :]
         self.inside = inside_cube(X).float()
-        self.idx = [cell_index(X, k) for k in range(1, levels + 1)]
-        self.vox = self._voxel_index(X)
-        self.c = colour(X, levels)
-        self.ts, self.o, self.d = ts, o, d
+        self.idx = [cell_index(X, k) for k in (1, 2)]
+        self.c = colour(X)
         self.bg = torch.tensor(BG_COLOR, dtype=torch.float32)
+        self.photos = self.render(MENGER)
 
-    @staticmethod
-    def _voxel_index(X):
-        v = torch.floor(X.clamp(0, 1 - 1e-7) * VOXEL_RES).long()
-        return (v[..., 0] * VOXEL_RES + v[..., 1]) * VOXEL_RES + v[..., 2]
-
-    def occ(self, P, rows=None, kind='recursive'):
-        sel = (lambda a: a) if rows is None else (lambda a: a[rows])
-        if kind == 'voxels':
-            return sel(self.inside) * P[sel(self.vox)]
-        o = sel(self.inside)
-        for idx in self.idx:
-            o = o * P[sel(idx)]
-        return o
-
-    def render(self, P, rows=None, kind='recursive', sigma_max=SIGMA_MAX):
-        P = torch.as_tensor(P, dtype=torch.float32)
-        sel = (lambda a: a) if rows is None else (lambda a: a[rows])
-        alpha = 1 - torch.exp(-sigma_max * self.occ(P, rows, kind) * sel(self.delta))
+    def render(self, P):
+        P = torch.as_tensor(np.asarray(P, float), dtype=torch.float32)
+        occ = self.inside * P[self.idx[0]] * P[self.idx[1]]
+        alpha = 1 - torch.exp(-SIGMA_MAX * occ * self.delta)
         trans = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1 - alpha], dim=1), dim=1)
-        w = trans[:, :-1] * alpha
-        return (w[..., None] * sel(self.c)).sum(1) + trans[:, -1:] * self.bg, w
+        return ((trans[:, :-1] * alpha)[..., None] * self.c).sum(1) + trans[:, -1:] * self.bg
 
-    def images(self, P, kind='recursive'):
-        C, _ = self.render(P, kind=kind)
-        return C.reshape(len(self.cams), self.res, self.res, 3).numpy()
-
-    def first_hit(self, view, i, j, P):
-        """World point where the ray of pixel (i, j) of `view` collects most of its weight."""
-        r = view * self.res * self.res + i * self.res + j
-        rows = torch.tensor([r])
-        _, w = self.render(P, rows)
-        k = int(torch.argmax(w[0]))
-        if float(w[0, k]) < 1e-3:
-            return None
-        return (self.o[r] + self.ts[r, k] * self.d[r]).numpy()
+    def __call__(self, P):
+        return float(((self.render(P) - self.photos) ** 2).sum(-1).mean())
 
 
-def loss_of(views, P, targets, kind='recursive'):
-    C, _ = views.render(P, kind=kind)
-    return float(((C - targets) ** 2).sum(-1).mean())
+# ---------------------------------------------------------------- the networks
+
+class PosEnc(nn.Module):
+    """gamma(x) = (x, sin(2^k pi x), cos(2^k pi x)), k = 0..n-1 (NeRF's positional encoding)."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.register_buffer('f', 2.0 ** torch.arange(n) * math.pi)
+
+    def forward(self, x):
+        xb = (x[..., None] * self.f).flatten(-2)
+        return torch.cat([x, torch.sin(xb), torch.cos(xb)], dim=-1)
 
 
-def gradient(views, P, targets):
-    """dL/dP_j of the soft model at the current pattern (27,)."""
-    with torch.enable_grad():
-        p = torch.tensor(np.asarray(P, float), dtype=torch.float32, requires_grad=True)
-        C, _ = views.render(p)
-        loss = ((C - targets) ** 2).sum(-1).mean()
-        loss.backward()
-    return p.grad.numpy().astype(float)
+def mlp(n_in, hidden, n_out, depth):
+    layers, d = [], n_in
+    for _ in range(depth):
+        layers += [nn.Linear(d, hidden), nn.ReLU()]
+        d = hidden
+    return nn.Sequential(*layers, nn.Linear(d, n_out))
 
 
-def flip_costs(views, P, targets, kind='recursive'):
-    """L(P with bit j flipped) - L(P) for every j: what each single click would do."""
-    P = np.asarray(P, float)
-    base = loss_of(views, P, targets, kind)
-    out = np.empty(len(P))
-    for j in range(len(P)):
-        Q = P.copy()
-        Q[j] = 1 - Q[j]
-        out[j] = loss_of(views, Q, targets, kind) - base
-    return out
+N_FREQ, HIDDEN, DEPTH = 6, 128, 4
+NET_TEXT = f'x → γ(x) ({N_FREQ} frequencies) → {DEPTH} × {HIDDEN} ReLU →'
 
 
-class Trainer:
-    """Adam on logits theta, P = sigmoid(theta), random batches of rays (as NeRF).
-    kind 'recursive': 27 parameters; 'voxels': 9^3 = 729 free voxels, no prior."""
+class SDFNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.enc, self.net = PosEnc(N_FREQ), mlp(3 + 6 * N_FREQ, HIDDEN, 1, DEPTH)
 
-    def __init__(self, views, targets, kind="recursive", lr=0.2, batch=2048, steps=150, seed=0):
-        self.views, self.targets, self.kind = views, targets, kind
-        self.n = 27 if kind == 'recursive' else VOXEL_RES ** 3
-        self.theta = torch.zeros(self.n, requires_grad=True)
-        self.opt = torch.optim.Adam([self.theta], lr=lr)
-        self.gen = torch.Generator().manual_seed(seed)
-        self.batch, self.steps, self.k = batch, steps, 0
-        self.losses = []
+    def forward(self, x):
+        return self.net(self.enc(x)).squeeze(-1)
 
-    @property
-    def P(self):
-        return torch.sigmoid(self.theta).detach().numpy().astype(float)
 
-    @property
-    def done(self):
-        return self.k >= self.steps
+class NeRFNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.enc, self.net = PosEnc(N_FREQ), mlp(3 + 6 * N_FREQ, HIDDEN, 4, DEPTH)
+
+    def forward(self, x):
+        y = self.net(self.enc(x))
+        return torch.relu(y[..., 0]), torch.sigmoid(y[..., 1:])
+
+
+SDF_BOX = (-0.05, 1.05)
+
+
+class SDFFit:
+    """DeepSDF-style fit of one shape: random points near and far from the surface,
+    L1 loss on the clamped signed distance."""
+
+    def __init__(self, seed=0, lr=2e-3, batch=4096, clamp=0.1):
+        torch.manual_seed(seed)
+        self.net = SDFNet()
+        self.opt = torch.optim.Adam(self.net.parameters(), lr=lr)
+        self.batch, self.clamp, self.k, self.losses = batch, clamp, 0, []
 
     def step(self, n=1):
-        R = self.targets.shape[0]
         for _ in range(n):
-            if self.done:
-                break
-            rows = torch.randint(0, R, (self.batch,), generator=self.gen)
+            far = torch.rand(self.batch, 3) * 1.2 - 0.1
+            cand = torch.rand(4 * self.batch, 3) * 1.1 - 0.05
+            near = cand[menger_sdf(cand).abs() < 0.03][:self.batch]
+            x = torch.cat([far, near])
+            f = menger_sdf(x).clamp(-self.clamp, self.clamp)
             with torch.enable_grad():
-                C, _ = self.views.render(torch.sigmoid(self.theta), rows, self.kind)
-                loss = ((C - self.targets[rows]) ** 2).sum(-1).mean()
+                loss = (self.net(x).clamp(-self.clamp, self.clamp) - f).abs().mean()
                 self.opt.zero_grad()
                 loss.backward()
                 self.opt.step()
             self.losses.append(float(loss))
             self.k += 1
 
-    def snapped(self):
-        return (self.P > 0.5).astype(float)
+    def grid(self, G=88):
+        g = torch.linspace(SDF_BOX[0], SDF_BOX[1], G)
+        X = torch.stack(torch.meshgrid(g, g, g, indexing='ij'), dim=-1).reshape(-1, 3)
+        return torch.cat([self.net(X[i:i + 65536]) for i in range(0, X.shape[0], 65536)]).reshape(G, G, G)
+
+    def query(self, p):
+        return float(self.net(torch.tensor(np.asarray(p, float)[None], dtype=torch.float32))[0])
 
 
-def train_views(levels=LEVEL):
-    return Views([orbit_camera(*v) for v in TRAIN_VIEWS], levels=levels)
+def trace_sdf_grid(vals, cam, w, h, steps=110):
+    """Sphere-trace an SDF stored on a grid over SDF_BOX (trilinear lookups)."""
+    lo, hi = SDF_BOX
+    vol = vals.permute(2, 1, 0)[None, None]               # grid_sample wants [z, y, x]
+
+    def f(p):
+        q = (p - lo) / (hi - lo) * 2 - 1
+        return F.grid_sample(vol, q[None, None, None], align_corners=True, padding_mode='border').reshape(-1)
+
+    o, d = cam.rays(w, h)
+    tn, tf, hit = box_intersect(o, d)
+    t, act = tn.clone(), hit.clone()
+    for _ in range(steps):
+        idx = torch.nonzero(act).squeeze(1)
+        if idx.numel() == 0:
+            break
+        v = f(o[idx] + t[idx, None] * d[idx])
+        conv = v < 1e-3
+        t[idx] = t[idx] + torch.where(conv, torch.zeros_like(v), 0.8 * v.clamp(min=1e-3))
+        act[idx] = ~conv & (t[idx] < tf[idx])
+    p = o + t[:, None] * d
+    img = torch.tensor(BG_COLOR, dtype=torch.float32).expand(o.shape[0], 3).clone()
+    i = torch.nonzero(hit & (t < tf)).squeeze(1)
+    if i.numel():
+        i = i[f(p[i]) < 5e-3]
+        e = torch.eye(3) * 2e-3
+        nrm = torch.stack([f(p[i] + e[k]) - f(p[i] - e[k]) for k in range(3)], dim=-1)
+        nrm = nrm / nrm.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+        img[i] = _lit(p[i], nrm, d[i], colour(p[i]))
+    return img.reshape(h, w, 3).numpy()
 
 
-def held_view(levels=LEVEL):
-    return Views([orbit_camera(*HELD_VIEW)], levels=levels)
+class NeRFFit:
+    """Fit NeRFNet to photos of the sponge from N_VIEWS cameras: random batches of rays,
+    stratified samples, the same volume rendering as tab 3, squared error."""
+
+    N_VIEWS, RES, SAMPLES = 16, 64, 48
+
+    def __init__(self, seed=0, lr=2e-3, batch=1024):
+        torch.manual_seed(seed)
+        az = [(i * 137.508) % 360 for i in range(self.N_VIEWS)]
+        el = np.degrees(np.arcsin(np.linspace(-0.8, 0.8, self.N_VIEWS)))
+        self.cams = [orbit_camera(a, e) for a, e in zip(az, el)]
+        self.photos = [render_image(c, self.RES, n=256) for c in self.cams]
+        rays = [c.rays(self.RES) for c in self.cams]
+        self.o = torch.cat([r[0] for r in rays])
+        self.d = torch.cat([r[1] for r in rays])
+        self.C = torch.cat([torch.tensor(p).reshape(-1, 3) for p in self.photos])
+        self.net = NeRFNet()
+        self.opt = torch.optim.Adam(self.net.parameters(), lr=lr)
+        self.gen = torch.Generator().manual_seed(seed)
+        self.batch, self.k, self.losses = batch, 0, []
+
+    def step(self, n=1):
+        for _ in range(n):
+            i = torch.randint(0, self.o.shape[0], (self.batch,), generator=self.gen)
+            with torch.enable_grad():
+                pred = volume_render(self.o[i], self.d[i], self.net, self.SAMPLES, True, self.gen)
+                loss = ((pred - self.C[i]) ** 2).mean()
+                self.opt.zero_grad()
+                loss.backward()
+                self.opt.step()
+            self.losses.append(float(loss))
+            self.k += 1
+
+    def render(self, cam, w, h, n=64):
+        return render_image(cam, w, h, n, field=self.net)
 
 
-MYSTERY_FILES = [f'nerf_mystery_{i}.png' for i in range(len(TRAIN_VIEWS))] + ['nerf_mystery_held.png']
-
-
-def load_mystery():
-    """The mystery photos (3 training views + held-out), float (4, res, res, 3), or None."""
-    import matplotlib.image as mpimg
-    imgs = []
-    for f in MYSTERY_FILES:
-        p = os.path.join(ASSETS, f)
-        if not os.path.exists(p):
-            return None
-        imgs.append(mpimg.imread(p)[..., :3].astype(np.float32))
-    return np.stack(imgs)
-
-
-def released_mystery():
-    """The mystery pattern, if answers/n_mystery.json is present (and NERF_NO_ANSWERS is unset)."""
-    if os.environ.get('NERF_NO_ANSWERS'):
-        return None
-    p = os.path.join(ANSWERS, 'n_mystery.json')
-    try:
-        with open(p) as fh:
-            return np.array(json.load(fh)['P'], float)
-    except (OSError, ValueError, KeyError):
-        return None
-
-
-def pattern_text(P):
-    """Three 3x3 layers (z = 0, 1, 2), '#' full, '.' empty; rows are y from the top."""
-    P = np.asarray(P).round().astype(int)
-    rows = []
-    for iy in (2, 1, 0):
-        rows.append('   '.join(''.join('#' if P[flat(ix, iy, iz)] else '.' for ix in range(3)) for iz in range(3)))
-    return '\n'.join(rows)
+def psnr(mse):
+    return 99.0 if mse <= 1e-10 else -10 * math.log10(mse)
