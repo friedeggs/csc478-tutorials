@@ -442,3 +442,52 @@ sponge and two to sharpen. **Esc** quits.
 | `2026-11-19-nerf_demo.py` | The demo (pygame) |
 | `nerf_lib.py` | Given code: the Menger SDF and recursive occupancy, the colour field, cameras, an exact voxel ray caster for the 3D views, the volume renderer, the carving loss, and the two networks |
 | `notes/10-tutorial.md` | Design plan for the tutorial |
+
+## Tutorial 11 — 3D Gaussian Splatting vs NeRF (`2026-11-26-gaussian_splatting_demo.py`)
+
+*Build a snowman out of Gaussians by hand, watch how splatting turns them into an image, let gradient
+descent fit them to photos, and compare the result with a NeRF trained on the same photos.*
+
+The scene is a snowman with green mittens, a gift box and a candy cane, photographed from 24 views (two
+rings of 12). Three more views are never used for training: they are the **held-out** test of how well
+each method does on views it has not seen. Every tab is a 3D view you can orbit (drag empty space) and
+zoom (wheel); **every view you orbit to is a new view**. Hold **G** to see the true snowman from where
+you are. Press **V** to see the 24 training photos; click one to put the camera where it was taken.
+
+### Run
+
+Same setup as above (numpy, pygame, torch and matplotlib), then:
+
+```bash
+python 2026-11-26-gaussian_splatting_demo.py
+```
+
+### What to do
+
+| Tab | You do | You see |
+|---|---|---|
+| 1 Place | double-click to add a Gaussian; drag it to move it, Up / Down to move it in depth, drag the coloured handles to stretch and rotate it, Q / E to spin it, wheel on it to resize, `[` `]` for opacity, a swatch or **I** (eyedropper) for colour; **P** to render step by step | the PSNR from this view and over all 24 photos. **P** shows the four steps of rendering: project each Gaussian to a 2D ellipse, sort by depth, composite front to back (with the transmittance T), and the sum for one pixel |
+| 2 Optimize | Train, and add Gaussians with **N** (Shift + N: 50) | your Gaussians fitted to the photos by gradient descent, the new ones placed where the error is largest, and the PSNR on the held-out views |
+| 3 vs NeRF | Train both; click a pixel and press **F** or **B**; **D** depth, **O** floaters, **K** pretrained | the two methods side by side: render and training times, held-out PSNR, the forward pass of one pixel (a few sorted Gaussians vs 64 network evaluations), its backward pass (a few Gaussians vs weights in every layer), the depth maps, and the Gaussians floating away from the true surface |
+
+In Tab 1 a Gaussian's opacity may go up to 4: α = min(0.99, o·G) then has a solid core, so a handful of
+Gaussians can look like the snowman. Tabs 2 and 3 use the paper's range o ≤ 1.
+
+### Think about
+
+- Build the head from the front, then orbit 90°. Why can it look right from one view and wrong from another?
+- A pixel's colour is Σ T α c in both methods. Where do the α's come from in each?
+- Why is splatting so much faster to render than the NeRF?
+- One pixel's error moves only the few Gaussians that cover it, but changes weights in every layer of the NeRF. Why?
+- Where are the floaters, and why did the training photos not catch them?
+
+### Files
+
+| Path | What |
+|---|---|
+| `2026-11-26-gaussian_splatting_demo.py` | The demo (pygame) |
+| `gs_lib.py` | Given code: the snowman (SDF and exact render), cameras, the splatting renderer with every intermediate kept, the Gaussian optimizer, the NeRF, and the floater test |
+| `assets/gs_snowman_views.npz` | The 24 training and 3 held-out photos |
+| `assets/gs_fit_snowman.npz`, `assets/gs_nerf_snowman.pt`, `assets/gs_pretrained_stats.json` | Pretrained Gaussians and NeRF for Tab 3 (**K**) |
+| `notes/11-tutorial.md` | Design plan for the tutorial |
+| `notes/11-make-assets.py`, `notes/11-design-object.py` | Instructor scripts: render the photos and pretrained fits; the design study of the snowman |
