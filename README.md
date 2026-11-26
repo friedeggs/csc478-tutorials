@@ -469,6 +469,7 @@ python 2026-11-26-gaussian_splatting_demo.py
 | 1 Place | double-click to add a Gaussian; drag it to move it, Up / Down to move it in depth, drag the coloured handles to stretch and rotate it, Q / E to spin it, wheel on it to resize, `[` `]` for opacity, a swatch or **I** (eyedropper) for colour; **P** to render step by step | the PSNR from this view and over all 24 photos. **P** shows the four steps of rendering: project each Gaussian to a 2D ellipse, sort by depth, composite front to back (with the transmittance T), and the sum for one pixel |
 | 2 Optimize | Train, and add Gaussians with **N** (Shift + N: 50) | your Gaussians fitted to the photos by gradient descent, the new ones placed where the error is largest, and the PSNR on the held-out views |
 | 3 vs NeRF | Train both; click a pixel and press **F** or **B**; **D** depth, **O** floaters, **K** pretrained | the two methods side by side: render and training times, held-out PSNR, the forward pass of one pixel (a few sorted Gaussians vs 64 network evaluations), its backward pass (a few Gaussians vs weights in every layer), the depth maps, and the Gaussians floating away from the true surface |
+| 4 Align | Train both; **M** colour / normals / flatness, **T** density or SDF term, **S** the sampled points, **K** start from the pretrained 3DGS | SuGaR's regularization (Guédon & Lepetit, CVPR 2024) next to plain 3DGS trained for the same steps: first an entropy term pushes opacities to 0 or 1 and Gaussians below 0.5 are dropped, then R = mean \|d(p) − d̄(p)\| compares the Gaussians' density with the density they would have if the nearest one were an opaque flat disc, and R_N lines up the density's gradient with that disc's normal. Live measures against the true snowman: flatness, normals, depth error, floaters |
 
 In Tab 1 a Gaussian's opacity may go up to 4: α = min(0.99, o·G) then has a solid core, so a handful of
 Gaussians can look like the snowman. Tabs 2 and 3 use the paper's range o ≤ 1.
@@ -480,13 +481,14 @@ Gaussians can look like the snowman. Tabs 2 and 3 use the paper's range o ≤ 1.
 - Why is splatting so much faster to render than the NeRF?
 - One pixel's error moves only the few Gaussians that cover it, but changes weights in every layer of the NeRF. Why?
 - Where are the floaters, and why did the training photos not catch them?
+- In Tab 4, which numbers does SuGaR improve and which does it not? Why does a Gaussian need to be flat and opaque before you can read a surface off it?
 
 ### Files
 
 | Path | What |
 |---|---|
 | `2026-11-26-gaussian_splatting_demo.py` | The demo (pygame) |
-| `gs_lib.py` | Given code: the snowman (SDF and exact render), cameras, the splatting renderer with every intermediate kept, the Gaussian optimizer, the NeRF, and the floater test |
+| `gs_lib.py` | Given code: the snowman (SDF and exact render), cameras, the splatting renderer with every intermediate kept, the Gaussian optimizer, the SuGaR regularization, the NeRF, and the floater and surface-alignment measures |
 | `assets/gs_snowman_views.npz` | The 24 training and 3 held-out photos |
 | `assets/gs_fit_snowman.npz`, `assets/gs_nerf_snowman.pt`, `assets/gs_pretrained_stats.json` | Pretrained Gaussians and NeRF for Tab 3 (**K**) |
 | `notes/11-tutorial.md` | Design plan for the tutorial |

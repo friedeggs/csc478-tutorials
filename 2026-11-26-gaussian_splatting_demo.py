@@ -6,9 +6,11 @@ A snowman with a gift box and a candy cane, rebuilt from photos three ways:
     2 Optimize   start from your Gaussians, add more with N, and let gradient descent fit them all
     3 vs NeRF    the same photos fitted by a NeRF: forward and backward pass side by side, speed,
                  depth and floaters
+    4 Align      SuGaR's regularization: binary opacities, then flat Gaussians lying on the surface,
+                 next to plain 3DGS trained for the same steps
 
 Everywhere: drag empty space to orbit (every view is a new view), wheel to zoom, hold G for the true
-snowman from this view, 1-3 to change tab, Esc to quit.
+snowman from this view, V for the training photos, 1-4 to change tab, Esc to quit.
 
 Run:  python 2026-11-26-gaussian_splatting_demo.py      (--tab 2 starts on a tab)
 """
@@ -52,7 +54,7 @@ SANS = 'helveticaneue,helvetica,arial,dejavusans'
 MONO = 'menlo,consolas,dejavusansmono,couriernew,monospace'
 SUB = str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
 
-TABS = [(1, 'Place'), (2, 'Optimize'), (3, 'vs NeRF')]
+TABS = [(1, 'Place'), (2, 'Optimize'), (3, 'vs NeRF'), (4, 'Align')]
 HELP = {
     1: 'Double-click: add  ·  drag it: move  ·  Up/Down: depth  ·  drag a handle: stretch + rotate  ·  Q/E: spin  '
        '·  wheel on it: size  ·  [ ]: opacity  ·  I: eyedropper  ·  D: copy  ·  X: delete  ·  U: undo  ·  P: render step by step  '
@@ -61,11 +63,14 @@ HELP = {
        'from tab 1  ·  drag: orbit  ·  V: training photos  ·  hold G: truth',
     3: 'Space: train both / pause  ·  click: choose a pixel  ·  F: forward pass  ·  B: backward pass  ·  D: depth  '
        '·  O: floaters  ·  K: load pretrained  ·  V: training photos  ·  hold G: truth',
+    4: 'Space: train both / pause  ·  M: colour / normals / flatness  ·  T: density / SDF term  ·  S: sample points  '
+       '·  R: start again from tab 2  ·  K: from the pretrained 3DGS  ·  V: training photos  ·  hold G: truth',
 }
 OBJECTIVE = {
     1: 'A 3DGS scene is a list of Gaussians: position, scale, rotation, opacity, colour.',
     2: 'Gradient descent moves every Gaussian until the renders match all 24 photos.',
     3: 'Same compositing sum, different alphas: a few sorted Gaussians vs many samples of a network.',
+    4: 'SuGaR: make every Gaussian an opaque flat disc lying on the surface.',
 }
 HANDLE_R = 2.0          # handles sit at 2 sigma along each axis
 STAGES = ['Project', 'Sort', 'Composite', 'One pixel']
@@ -152,7 +157,7 @@ class App:
         self.tex = TexCache()
         self.clock = pygame.time.Clock()
         self.tab = args.tab
-        self.orbits = {1: Orbit(), 2: Orbit(), 3: Orbit()}
+        self.orbits = {1: Orbit(), 2: Orbit(), 3: Orbit(), 4: Orbit()}
         self.truth = L.TruthWorker()
         self.train_photos, self.held_photos = L.load_photos()
         self.drag = None
@@ -195,6 +200,12 @@ class App:
         self.gs_render_ms = None
         self.nerf_floaters = None
         self.held3_t = 0.0
+        # tab 4
+        self.al = None
+        self.al_run = False
+        self.al_mode = 1
+        self.al_term = 'density'
+        self.show_samples = False
 
     # ------------------------------------------------------------ helpers
 
@@ -349,7 +360,7 @@ class App:
 
     def draw_header(self):
         self.text('Gaussian splatting vs NeRF', 20, 20, 'title')
-        x = VIEW.right - 360
+        x = VIEW.right - 470
         for k, name in TABS:
             on = k == self.tab
             t = self.fonts['tab'].render(f'{k}  {name}', True, WHITE if on else FG)
@@ -1418,6 +1429,185 @@ class App:
         self.para('The same weights compute every point, so one pixel\'s error reaches every layer (the zeros: '
                   'ReLUs that are off along this ray).', x0, y, font='small', col=MUTED, lh=16)
 
+    # ============================================================ tab 4: align to the surface (SuGaR)
+
+    def ensure_align(self, reset=False, pretrained=False):
+        if self.al is not None and not reset and not pretrained:
+            return
+        gp = L.ASSETS / 'gs_fit_snowman.npz'
+        if pretrained or self.fit is None or self.fit.k < 200:
+            if not gp.exists():
+                self.ensure_fit()
+                G, src = self.fit.gaussians(), 'tab 2 (untrained)'
+            else:
+                G, src = L.Gaussians.load(gp), 'the pretrained 3DGS'
+        else:
+            G, src = self.fit.gaussians(), f'tab 2 ({self.fit.k} steps)'
+        self.al = dict(plain=L.SuGaRFit(G, self.train_photos, self.held_photos, regularize=False),
+                       sugar=L.SuGaRFit(G, self.train_photos, self.held_photos, term=self.al_term),
+                       src=src, n0=len(G), stats=None, stats_t=0.0)
+        self.al_run = False
+        for k in ('a4l', 'a4r'):
+            self.cache.pop(k, None)
+        self.update_align_stats(force=True)
+        if reset or pretrained:
+            self.say(f'Both start from {src}: {len(G)} Gaussians')
+
+    def update_align_stats(self, force=False):
+        a = self.al
+        if not force and time.time() - a['stats_t'] < (5.0 if self.al_run else 0.5):
+            return
+        out = {}
+        for k in ('plain', 'sugar'):
+            G = a[k].gaussians()
+            st = L.align_stats(G)
+            st['depth'] = L.depth_error(G)
+            st['floaters'] = int(L.gaussian_floaters(G).sum())
+            st['n'] = len(G)
+            st['psnr'] = a[k].held_psnr()
+            out[k] = st
+        a['stats'], a['stats_t'] = out, time.time()
+
+    def align_surface(self, name, fit, rect, cam):
+        G = fit.gaussians()
+        if self.al_mode == 1:
+            G.color = L.normal_colours(G, cam)
+        elif self.al_mode == 2:
+            G.color = L.flatness_colours(G)
+        c = self.cache.get(name)
+        ver = (fit.k, len(fit), self.al_mode)
+        stale = c is None or c['key'][:3] != (self.orbits[4].key(), *self.res(rect)) or (
+            c['key'][3] != ver and (not self.al_run or time.time() - c.get('t', 0) > 0.5))
+        if stale:
+            self.cache.pop(name, None)
+            c = self.splat_surface(name, G, rect, ver)
+            c['t'] = time.time()
+        return c['surf']
+
+    def draw_tab4(self):
+        self.ensure_align()
+        a = self.al
+        orbit = self.orbits[4]
+        cam = orbit.cam()
+        left, right = HALVES
+        sug = a['sugar']
+        if self.holding_g():
+            ts, label = self.truth_surface(left, orbit.key(), cam)
+            self.screen.blit(ts, left.topleft)
+            self.screen.blit(ts, right.topleft)
+            self.view_label(label, left)
+        else:
+            self.screen.blit(self.align_surface('a4l', a['plain'], left, cam), left.topleft)
+            self.screen.blit(self.align_surface('a4r', sug, right, cam), right.topleft)
+            mode = ['', '  ·  normals', '  ·  flatness'][self.al_mode]
+            self.view_label('3DGS: photos only' + mode, left)
+            ph = sug.phase()
+            if ph == 1:
+                lab = f'+ SuGaR  ·  phase 1: opacities to 0 or 1 ({sug.ak}/{sug.ENT_STEPS})'
+            else:
+                lab = f'+ SuGaR  ·  phase 2: flat on the surface ({sug.term} term)'
+            self.view_label(lab + mode, right)
+            if self.show_samples and sug.samples is not None and ph == 2:
+                with self.clip(right):
+                    p, r = sug.samples
+                    u, v, z = self.project(p, right, cam)
+                    rmax = max(float(np.percentile(r, 95)), 1e-6)
+                    for i in range(0, len(p), 2):
+                        if z[i] > L.NEAR:
+                            t = min(1.0, r[i] / rmax)
+                            pygame.draw.circle(self.screen, lerp_c((250, 250, 250), W_C, t), (u[i], v[i]), 2)
+            if self.al_mode == 2:
+                self.flat_legend(right)
+        for r in HALVES:
+            pygame.draw.rect(self.screen, LINE, r, 1)
+        self.update_align_stats()
+        self.panel4()
+
+    def flat_legend(self, rect):
+        import matplotlib.cm as cm
+        x, y, w = rect.right - 150, rect.bottom - 30, 120
+        for i in range(w):
+            pygame.draw.line(self.screen, to_rgb(cm.coolwarm(i / (w - 1))[:3]), (x + i, y), (x + i, y + 8))
+        self.text('flat', x - 26, y - 4, 'small', ON_SLATE)
+        self.text('round', x + w + 4, y - 4, 'small', ON_SLATE)
+
+    def panel4(self):
+        a = self.al
+        sug = a['sugar']
+        y = self.panel('Align to the surface (SuGaR)')
+        x0 = PANEL.x + 24
+        c1, c2 = PANEL.x + 262, PANEL.right - 24
+        self.rtext('photos only', c1, y, 'bold')
+        self.rtext('+ SuGaR', c2, y, 'bold')
+        y += 20
+        st = a['stats']
+        rows = [('Gaussians', 'n', '{:d}'), ('held-out PSNR', 'psnr', '{:.1f} dB'),
+                ('flatness (0 = disc)', 'flat', '{:.2f}'), ('normal vs true surface', 'normal', '{:.2f}'),
+                ('depth error (held-out)', 'depth', '{:.3f}'), ('floaters', 'floaters', '{:d}')]
+        for lab, k, fmt in rows:
+            self.text(lab, x0, y, 'small', MUTED)
+            self.rtext(fmt.format(st['plain'][k]), c1, y, 'mono')
+            self.rtext(fmt.format(st['sugar'][k]), c2, y, 'mono')
+            y += 18
+        self.text(f'both started from {a["src"]}; step {sug.k}', x0, y + 2, 'small', FAINT)
+        y += 26
+        pygame.draw.line(self.screen, LINE, (x0, y), (PANEL.right - 24, y))
+        y += 8
+        lam = sug.LAMBDA
+        t = sug.terms
+        ph = sug.phase()
+        col1 = FG if ph == 1 else FAINT
+        col2 = FG if ph == 2 else FAINT
+        self.text(f'Phase 1 ({sug.ENT_STEPS} steps), then drop opacity < 0.5', x0, y, 'bold', col1)
+        y += 20
+        y = self.eq(r'$E = -\mathrm{mean}_g\,[\alpha_g\log\alpha_g + (1-\alpha_g)\log(1-\alpha_g)]$', x0, y, 11, col1)
+        if ph == 1 and 'entropy' in t:
+            self.rtext(f'E = {t["entropy"]:.3f}', PANEL.right - 24, y - 16, 'mono')
+        y += 8
+        self.text('Phase 2: points p sampled from the Gaussians', x0, y, 'bold', col2)
+        y += 20
+        y = self.eq(r'$d(p) = \sum_g \alpha_g\, e^{-\frac{1}{2}(p-\mu_g)^\top\Sigma_g^{-1}(p-\mu_g)}$', x0, y, 12, col2) + 2
+        y = self.eq(r'$\bar d(p) = e^{-\langle p-\mu_{g^*},\, n_{g^*}\rangle^2 / 2 s_{g^*}^2}$', x0, y, 12, col2)
+        self.text('g*: the Gaussian nearest p;  n, s: its thinnest axis, scale', x0, y, 'small', col2 if ph == 2 else FAINT)
+        y += 18
+        if sug.term == 'density':
+            y = self.eq(r'$R = \mathrm{mean}_p\,|d(p) - \bar d(p)|$', x0, y, 12, col2)
+        else:
+            y = self.eq(r'$R = \mathrm{mean}_p\,|\hat f(p) - f(p)|,\ \ f = s_{g^*}\sqrt{-2\log d}$', x0, y, 12, col2)
+        if ph == 2 and sug.term in t:
+            self.rtext(f'{t[sug.term]:.3f}', PANEL.right - 24, y - 16, 'mono')
+        y += 2
+        y = self.eq(r'$R_N = \mathrm{mean}_p\,\| \nabla f/|\nabla f| - n_{g^*} \|^2$', x0, y, 12, col2)
+        if ph == 2 and 'normal' in t:
+            self.rtext(f'{t["normal"]:.3f}', PANEL.right - 24, y - 16, 'mono')
+        y += 4
+        self.text(f'L = L1 + {lam["entropy"]:g} E   (phase 1)', x0, y, 'monos', col1)
+        y += 15
+        self.text(f'L = L1 + {lam[sug.term]:g} R + {lam["normal"]:g} R_N   (phase 2)', x0, y, 'monos', col2)
+        y += 22
+        x = self.button('Pause (Space)' if self.al_run else 'Train both (Space)', self.toggle_align, x0, y, primary=True)
+        x = self.button(['Colour', 'Normals', 'Flatness'][self.al_mode] + ' (M)', self.cycle_align_mode, x, y)
+        self.button('Samples (S)', self.toggle_samples, x, y)
+        y += 34
+        x = self.button(f'{"Density" if sug.term == "density" else "SDF"} term (T)', self.toggle_term, x0, y)
+        x = self.button('Again (R)', lambda: self.ensure_align(reset=True), x, y)
+        self.button('Pretrained (K)', lambda: self.ensure_align(pretrained=True), x, y)
+
+    def toggle_align(self):
+        self.ensure_align()
+        self.al_run = not self.al_run
+
+    def cycle_align_mode(self):
+        self.al_mode = (self.al_mode + 1) % 3
+
+    def toggle_samples(self):
+        self.show_samples = not self.show_samples
+
+    def toggle_term(self):
+        self.al_term = 'sdf' if self.al_term == 'density' else 'density'
+        if self.al is not None:
+            self.al['sugar'].term = self.al_term
+
     # ------------------------------------------------------------ input
 
     def select_tab(self, k):
@@ -1429,6 +1619,8 @@ class App:
             self.ensure_fit()
         if k == 3:
             self.ensure_nerf()
+        if k == 4:
+            self.ensure_align()
 
     def mouse_down(self, ev):
         if ev.button not in (1, 3):
@@ -1562,7 +1754,7 @@ class App:
         ctrl = ev.mod & (pygame.KMOD_CTRL | pygame.KMOD_META)
         if k == pygame.K_ESCAPE:
             raise SystemExit
-        if k in (pygame.K_1, pygame.K_2, pygame.K_3):
+        if k in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
             self.select_tab(k - pygame.K_0)
             return
         if k == pygame.K_v:
@@ -1629,6 +1821,19 @@ class App:
                 self.toggle_floaters()
             elif k == pygame.K_k:
                 self.load_pretrained()
+        elif self.tab == 4:
+            if k == pygame.K_SPACE:
+                self.toggle_align()
+            elif k == pygame.K_m:
+                self.cycle_align_mode()
+            elif k == pygame.K_t:
+                self.toggle_term()
+            elif k == pygame.K_s:
+                self.toggle_samples()
+            elif k == pygame.K_r:
+                self.ensure_align(reset=True)
+            elif k == pygame.K_k:
+                self.ensure_align(pretrained=True)
 
     def update(self, dt):
         if self.tab == 1 and self.anim is not None:
@@ -1652,6 +1857,11 @@ class App:
                 self.fit.held_psnr()
                 self.nerf.held_psnr()
                 self.held3_t = time.time()
+        if self.tab == 4 and self.al_run and self.al is not None:
+            sug, plain = self.al['sugar'], self.al['plain']
+            while time.time() < budget:            # same number of steps for both
+                sug.step()
+                plain.step()
 
     def handle(self, ev):
         if ev.type == pygame.QUIT:
@@ -1686,7 +1896,7 @@ class App:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('--tab', type=int, default=1, choices=range(1, 4), help='start on this tab')
+    ap.add_argument('--tab', type=int, default=1, choices=range(1, 5), help='start on this tab')
     App(ap.parse_args()).loop()
 
 

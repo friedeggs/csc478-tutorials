@@ -912,6 +912,8 @@ class GSFit:
                     out = splat(self.cams[idx], self.res, self.res, None, tensors=ts)
                     loss = loss + (out['img'] - self.photos[idx]).abs().mean()
                 loss = loss / self.batch
+                self.photo_loss = float(loss.detach())
+                loss = loss + self.regularize(ts, idx, out)
                 self.opt.zero_grad()
                 loss.backward()
                 self.opt.step()
@@ -922,6 +924,10 @@ class GSFit:
             self.step_ms.append(1000 * dt)
             if self.k % 50 == 0:
                 self.prune()
+
+    def regularize(self, ts, idx, out):
+        """Extra loss terms (none here; SuGaRFit adds the surface alignment)."""
+        return 0
 
     def _edit(self, keep=None, extra=None):
         """Keep a subset and/or append new Gaussians, carrying Adam's moments along."""
@@ -990,6 +996,162 @@ class GSFit:
 
     def train_psnr(self):
         return psnr(float(((self.renders() - self.photos) ** 2).mean()))
+
+
+# ---------------------------------------------------------------- SuGaR: aligning Gaussians with the surface
+
+class SuGaRFit(GSFit):
+    """GSFit plus the surface-alignment regularization of SuGaR (Guedon & Lepetit, CVPR 2024), on a short
+    schedule for this small scene:
+
+    phase 1 (ENT_STEPS steps)  entropy of the opacities, E = -mean[a log a + (1 - a) log(1 - a)], pushes each
+                               opacity to 0 or 1; then Gaussians with opacity < 0.5 are removed
+    phase 2                    R (density or SDF version) and R_N on points p sampled from the Gaussians
+
+    With g* the Gaussian nearest to p (in Mahalanobis distance), n* its shortest axis and s* its shortest scale:
+        d(p)    = sum_g a_g exp(-1/2 (p - mu_g)^T Sigma_g^-1 (p - mu_g))      the actual density
+        dbar(p) = exp(-<p - mu*, n*>^2 / (2 s*^2))                          the density if g* were flat, opaque
+                                                                            and alone
+        density version   R = mean |d(p) - dbar(p)|
+        SDF version       R = mean |fhat(p) - f(p)|,  f = s* sqrt(-2 log d(p))  (distance the density implies)
+                          fhat(p) = rendered depth at p's pixel - depth of p    (distance the depth map says)
+        R_N = mean || grad f / |grad f| - n* ||^2  (up to the sign of n*: 2 - 2 |cos|)
+    The paper sums d over each Gaussian's 16 nearest neighbours; with ~1 000 Gaussians we sum over all."""
+
+    ENT_STEPS = 300
+    N_SAMPLES = 1024
+    DETACH = False
+    LAMBDA = dict(entropy=0.05, density=0.002, sdf=0.02, normal=0.0005)   # tuned for this scene (see notes)
+
+    def __init__(self, G, photos, held=None, term='density', regularize=True, **kw):
+        super().__init__(G, photos, held, **kw)
+        self.term = term
+        self.on = regularize
+        self.ak = 0                     # steps taken with the regularization on
+        self.terms = {}
+        self.samples = None             # the last step's sample points and their residuals (for drawing)
+
+    def phase(self):
+        if not self.on:
+            return 0
+        return 1 if self.ak < self.ENT_STEPS else 2
+
+    def regularize(self, ts, idx, out):
+        if not self.on:
+            return 0
+        mean, R, scale, color, opac = ts
+        self.ak += 1
+        lam = self.LAMBDA
+        if self.ak <= self.ENT_STEPS:
+            o = opac.clamp(1e-6, 1 - 1e-6) / self.omax
+            E = -(o * torch.log(o) + (1 - o) * torch.log(1 - o)).mean()
+            self.terms = dict(entropy=float(E.detach()))
+            return lam['entropy'] * E
+        n = len(mean)
+        P = min(self.N_SAMPLES, 4 * n)
+        gi = torch.as_tensor(self.rng.integers(0, n, P))
+        eps = torch.as_tensor(self.rng.standard_normal((P, 3)), dtype=torch.float32)
+        p = mean[gi] + torch.einsum('pij,pj->pi', R[gi], scale[gi] * eps)     # p ~ the Gaussians (differentiable)
+        if self.DETACH:
+            p = p.detach()
+        diff = p[None] - mean[:, None]                                  # (N, P, 3)
+        loc = torch.einsum('nji,npj->npi', R, diff) / scale[:, None]   # S^-1 R^T (p - mu)
+        q = (loc ** 2).sum(-1)                                          # Mahalanobis^2, (N, P)
+        wg = opac[:, None] * torch.exp(-0.5 * q)
+        d = wg.sum(0)                                                   # d(p)
+        gs = q.detach().argmin(0)                                       # g*
+        kmin = scale.detach()[gs].argmin(1)
+        nstar = R[gs, :, kmin]                                          # shortest axis of g*
+        sstar = scale[gs, kmin]
+        proj = ((p - mean[gs]) * nstar).sum(-1)
+        dbar = torch.exp(-0.5 * proj ** 2 / sstar ** 2)
+        if self.term == 'density':
+            res = d - dbar
+            Rt = res.abs().mean()
+        else:
+            cam = self.cams[idx]
+            Rc = torch.tensor(cam.R, dtype=torch.float32)
+            Xc = (p - torch.tensor(cam.eye, dtype=torch.float32)) @ Rc.T
+            fl = cam.focal(self.res, self.res)
+            u = self.res / 2 + fl * Xc[:, 0] / Xc[:, 2]
+            v = self.res / 2 - fl * Xc[:, 1] / Xc[:, 2]
+            dep = out['depth'].detach()
+            ok_map = torch.isfinite(dep)
+            dep = torch.where(ok_map, dep, torch.zeros_like(dep))
+            grid = torch.stack([u / self.res * 2 - 1, v / self.res * 2 - 1], -1)[None, None]
+            zs = torch.nn.functional.grid_sample(dep[None, None], grid, align_corners=False)[0, 0, 0]
+            cov = torch.nn.functional.grid_sample(ok_map.float()[None, None], grid, align_corners=False)[0, 0, 0]
+            valid = (cov > 0.99) & (u >= 0) & (u < self.res) & (v >= 0) & (v < self.res)
+            fhat = zs - Xc[:, 2]                                        # > 0: p is in front of the surface
+            f = sstar * torch.sqrt(-2 * torch.log(d.clamp(1e-6, 1 - 1e-6)))
+            res = torch.where(valid, fhat.abs() - f, torch.zeros_like(f))
+            Rt = res.abs().sum() / valid.sum().clamp(min=1)
+        # grad d = -sum_g a_g G_g Sigma_g^-1 (p - mu_g); grad f points the opposite way
+        sinv = torch.einsum('nij,npj->npi', R, loc / scale[:, None])
+        grad = -(wg[..., None] * sinv).sum(0)
+        a = grad / grad.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+        RN = (2 - 2 * (a * nstar).sum(-1).abs()).mean()
+        self.terms = {self.term: float(Rt.detach()), 'normal': float(RN.detach())}
+        self.samples = (p.detach().numpy(), res.detach().abs().numpy())
+        return lam[self.term] * Rt + lam['normal'] * RN
+
+    def step(self, n=1):
+        for _ in range(n):
+            super().step()
+            if self.on and self.ak == self.ENT_STEPS:
+                self.prune(0.5)                                         # SuGaR drops opacity < 0.5 after phase 1
+
+
+def align_stats(G):
+    """How surface-like the Gaussians are, measured against the true snowman (opacity-weighted):
+    flatness = median shortest / middle scale (0 = a flat disc, 1 = round), normal agreement = mean
+    |cos| between each Gaussian's shortest axis and the true surface normal nearest its centre, and the mean
+    distance of the centres from the true surface."""
+    if len(G) == 0:
+        return dict(flat=float('nan'), normal=float('nan'), dist=float('nan'))
+    s = np.sort(G.scale, axis=1)
+    R = G.R()
+    kmin = G.scale.argmin(1)
+    nrm = R[np.arange(len(G)), :, kmin]
+    d, _ = scene_sdf(G.mean)
+    true_n = sdf_normal(G.mean)
+    w = G.opacity / G.opacity.sum()
+    return dict(flat=float(np.median(s[:, 0] / s[:, 1])), normal=float((w * np.abs((nrm * true_n).sum(1))).sum()),
+                dist=float((w * np.abs(d)).sum()))
+
+
+_TRUE_DEPTH = {}
+
+
+def depth_error(G, views=HELD_VIEWS, res=PHOTO_RES):
+    """Mean |rendered depth - true depth| over the pixels where both see the snowman, on the held-out views
+    (the geometry the photos never showed directly)."""
+    errs = []
+    for a, e in views:
+        cam = orbit_camera(a, e)
+        if (a, e, res) not in _TRUE_DEPTH:
+            _TRUE_DEPTH[(a, e, res)] = render_truth(cam, res, depth=True)[1]
+        zt = _TRUE_DEPTH[(a, e, res)]
+        out = splat(cam, res, res, G)
+        z = np.where(out['cover'].numpy() > 0.5, out['depth'].numpy(), np.inf)
+        ok = np.isfinite(z) & np.isfinite(zt)
+        errs.append(np.abs(z[ok] - zt[ok]))
+    return float(np.concatenate(errs).mean())
+
+
+def normal_colours(G, cam):
+    """Each Gaussian's shortest axis (its normal), turned to face the camera, as an RGB colour."""
+    R = G.R()
+    n = R[np.arange(len(G)), :, G.scale.argmin(1)]
+    n = n * np.where(((cam.eye - G.mean) * n).sum(1, keepdims=True) < 0, -1, 1)
+    return 0.5 + 0.5 * n
+
+
+def flatness_colours(G):
+    """Shortest / middle scale: blue for flat discs, red for round blobs."""
+    import matplotlib.cm as cm
+    s = np.sort(G.scale, axis=1)
+    return cm.coolwarm(np.clip(s[:, 0] / s[:, 1], 0, 1))[:, :3]
 
 
 # ---------------------------------------------------------------- floaters
