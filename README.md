@@ -493,3 +493,54 @@ Gaussians can look like the snowman. Tabs 2 and 3 use the paper's range o ≤ 1.
 | `assets/gs_fit_snowman.npz`, `assets/gs_nerf_snowman.pt`, `assets/gs_pretrained_stats.json` | Pretrained Gaussians and NeRF for Tab 3 (**K**) |
 | `notes/11-tutorial.md` | Design plan for the tutorial |
 | `notes/11-make-assets.py`, `notes/11-design-object.py` | Instructor scripts: render the photos and pretrained fits; the design study of the snowman |
+
+## Tutorial 12 — Gaussian Point Splatting (`2026-12-03-gaussian_point_splatting_demo.py`)
+
+*Render one Gaussian with random points instead of alpha blending, and find out why the points need a new
+density and a random count.*
+
+Gaussian point splatting (Rijsdijk, Peters, Weinmann and Marroquim, SIGGRAPH 2026) renders huge 3DGS
+scenes without sorting: it samples opaque, pixel-sized points from each Gaussian and keeps the nearest
+point in every pixel. A pixel then shows a Gaussian if at least one of its points lands there, so the
+chance of that has to equal the Gaussian's opacity α. This demo is the paper's Fig. 3: one opaque Gaussian
+on a 40 × 40 pixel grid. Each tab shows one random sample, the chance each pixel is black (computed exactly),
+the target opacity, and slices along a row and a column (target green; rendered green when it matches,
+red when it does not).
+
+### Run
+
+Same setup as above (numpy, scipy, matplotlib and pygame), then:
+
+```bash
+python 2026-12-03-gaussian_point_splatting_demo.py
+```
+
+### What to do
+
+| Tab | You do | You see |
+|---|---|---|
+| 1 Naive | drag **Number of points N**; change the Gaussian's size, anisotropy and rotation | N points drawn from the Gaussian itself. A pixel turns black with probability 1 − (1 − q)ᴺ, where q is the chance one point lands there. At N = 2πσ₁σ₂ the centre is black only 63 % of the time; more points fill the centre but spread black too far. No N matches |
+| 2 Corrected | drag **Expected points λ**; **S** resets it to 2πσ₁σ₂·Li₂(1); **M** switches between a Poisson and a fixed count; shrink the size below 1 pixel | points drawn from the density ∝ −ln(1 − α) (radius u = Li₂⁻¹(ξ·Li₂(1)), r = √(−2 ln u)) and a Poisson count with mean λ. Then P(no point) = e^(−λq) = 1 − α in every pixel, at every size. With a fixed count small Gaussians go wrong (λ = 0.41 rounds to 0 points) |
+
+Everywhere: **Space** resample, **P** show the points, click a panel or use the arrows to choose the pixel
+whose row and column are plotted.
+
+### Think about
+
+- Each point lands on the centre pixel with probability q. Why is the centre black with probability
+  1 − (1 − q)ᴺ and not N·q? Where do the missing points go?
+- From P(no point) = e^(−m) = 1 − α, how many points should each pixel expect? Why does this need many more
+  points near the centre of an opaque Gaussian, but hardly any change in the faint tails?
+- Why is λ = 2πσ₁σ₂·Li₂(1) ≈ 1.645 · 2πσ₁σ₂, whatever the anisotropy and rotation?
+- For a large Gaussian a fixed count of 331 works as well as a Poisson count. Why does the paper still draw
+  the count at random?
+- For Gaussians smaller than a pixel the target is the pixel's average opacity. 3DGS evaluates α at the
+  pixel centre instead. Which looks better, and which matches the training of a 3DGS scene?
+
+### Files
+
+| Path | What |
+|---|---|
+| `2026-12-03-gaussian_point_splatting_demo.py` | The demo (pygame) |
+| `gps_lib.py` | Given code: the Gaussian, the per-pixel probabilities, naive and corrected sampling, Li₂ and its inverse. `python gps_lib.py` checks the formulas numerically |
+| `notes/12-tutorial.md` | Design notes for the tutorial |
