@@ -507,6 +507,14 @@ on a 40 × 40 pixel grid. Each tab shows one random sample, the chance each pixe
 the target opacity, and slices along a row and a column (target green; rendered green when it matches,
 red when it does not).
 
+### Papers
+
+- **2DGS:** Huang, Yu, Chen, Geiger and Gao, "2D Gaussian Splatting for Geometrically Accurate Radiance
+  Fields", SIGGRAPH 2024. [arXiv:2403.17888](https://arxiv.org/abs/2403.17888)
+- **GPS:** Rijsdijk, Peters, Weinmann and Marroquim, "Gaussian Point Splatting", ACM TOG 45(4), SIGGRAPH 2026.
+  [doi:10.1145/3811272](https://doi.org/10.1145/3811272) ·
+  [TU Delft page](https://publications.graphics.tudelft.nl/papers/854)
+
 ### Run
 
 Same setup as above (numpy, scipy, matplotlib and pygame), then:
